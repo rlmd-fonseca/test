@@ -156,29 +156,75 @@ for jar in remove:
 PY
 }
 runtime_pids() {
-  python3 - "$CF_INSTALL_DIR" <<'PY'
-import os, pathlib, sys
+  # Default mode lists only live processes for this installation. TERM mode
+  # rechecks identity through a pidfd so PID reuse cannot target another process.
+  python3 - "$CF_INSTALL_DIR" "${1:-list}" <<'PY'
+import os, pathlib, signal, sys
 root = str(pathlib.Path(sys.argv[1]).resolve())
+mode = sys.argv[2]
+if mode not in ('list', 'term'):
+    raise SystemExit('Invalid runtime process operation.')
+
+def identity(proc):
+    stat = (proc / 'stat').read_text().rsplit(')', 1)[1].split()
+    if stat[0] in ('Z', 'X'):
+        return None
+    exe = os.readlink(proc / 'exe')
+    args = (proc / 'cmdline').read_bytes().replace(b'\0', b' ').decode(errors='replace')
+    if exe.startswith(root + '/') and root + '/cfusion' in args:
+        return stat[19]  # /proc/PID/stat field 22: start time, after comm/state.
+    return None
+
 for proc in pathlib.Path('/proc').iterdir():
     if not proc.name.isdigit() or int(proc.name) == os.getpid():
         continue
+    matched = False
     try:
-        exe = os.readlink(proc / 'exe')
-        args = (proc / 'cmdline').read_bytes().replace(b'\0', b' ').decode(errors='replace')
-        if exe.startswith(root + '/') and root + '/cfusion' in args:
+        started = identity(proc)
+        if started is None:
+            continue
+        matched = True
+        if mode == 'list':
             print(proc.name)
-    except (OSError, PermissionError):
+            continue
+        if not hasattr(os, 'pidfd_open') or not hasattr(signal, 'pidfd_send_signal'):
+            raise SystemExit('Safe SIGTERM fallback requires Python/kernel pidfd support; no unguarded signal was sent.')
+        fd = os.pidfd_open(int(proc.name))
+        try:
+            if identity(proc) == started:
+                signal.pidfd_send_signal(fd, signal.SIGTERM)
+                print('Sent SIGTERM to verified ColdFusion runtime PID ' + proc.name)
+        finally:
+            os.close(fd)
+    except (FileNotFoundError, ProcessLookupError):
+        # Normal exit/PID disappearance during enumeration.
         pass
+    except PermissionError:
+        if mode == 'term' and matched:
+            raise SystemExit('Cannot validate/signal runtime PID ' + proc.name + '; stopping for review.')
 PY
 }
 stop_cf() {
-  local _
-  timeout -k 10 120 "$CF_INSTALL_DIR/cfusion/bin/coldfusion" stop 9>&- 3>&- 4>&- || log 'Stop command failed/timed out; checking this installation for a leftover runtime.'
-  for _ in {1..24}; do
+  local _ stop_status=0
+  timeout -k 10 120 "$CF_INSTALL_DIR/cfusion/bin/coldfusion" stop 9>&- 3>&- 4>&- || stop_status=$?
+  if (( stop_status != 0 )); then
+    log "Launcher stop failed/timed out (exit $stop_status); checking for this installation's leftover runtime."
+  else
+    # Give a successful launcher stop a short grace period for JVM teardown.
+    for _ in {1..6}; do
+      [[ -n $(runtime_pids) ]] || break
+      sleep 5
+    done
+  fi
+  if [[ -n $(runtime_pids) ]]; then
+    log 'Requesting SIGTERM for verified leftover ColdFusion processes; waiting up to 120 seconds. No SIGKILL will be used.'
+    runtime_pids term
+  fi
+  for _ in {1..60}; do
     [[ -n $(runtime_pids) ]] || break
-    sleep 5
+    sleep 2
   done
-  [[ -z $(runtime_pids) ]] || die 'ColdFusion runtime remains active. Hotfix/cache changes were aborted; inspect logs before retrying.'
+  [[ -z $(runtime_pids) ]] || die 'ColdFusion runtime remains active after SIGTERM. Cache changes/restart were aborted; inspect logs before retrying.'
   python3 - "$CF_ADMIN_PORT" <<'PY'
 import socket, sys
 with socket.socket() as probe:
